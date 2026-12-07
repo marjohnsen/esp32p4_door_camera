@@ -144,8 +144,9 @@ Not verified, because no hardware was available:
   (`video.c`, `audio.c`, `wifi.c`). The code builds, but it was not run.
 - Picture quality, sound quality and the default values in `settings.h`.
 - Echo suppression with a real speaker and microphone.
-- The pins of the board. They are the pins of the Waveshare ESP32-P4-NANO board support
-  package, which has the same layout.
+- The pins of the board on real hardware. The values agree with the Waveshare
+  `esp32_p4_platform` board support package, which the ESP32-P4-WIFI6 documentation
+  refers to.
 
 ## Troubleshooting
 
