@@ -9,17 +9,17 @@
 // Sensor resolution. The value must be a mode of the camera sensor.
 // OV5647 modes (sensor frame rate): 1920x1080 (30), 1280x960 (45),
 // 800x1280 (50), 800x800 (50), 800x640 (50).
-#define VIDEO_WIDTH             1920
-#define VIDEO_HEIGHT            1080
+#define VIDEO_WIDTH             800
+#define VIDEO_HEIGHT            640
 
 // Frame rate that is encoded and sent. The driver drops sensor frames, thus
 // the value must divide the sensor frame rate (30 -> 30, 15, 10, 6, 5 ...).
 // A value that does not divide it is decreased to the nearest value that does.
-#define VIDEO_FPS               15
+#define VIDEO_FPS               25
 
 // Target bitrate of the H.264 encoder. Range 25 to 25000 kbit/s.
 // This is the primary picture quality parameter.
-#define VIDEO_BITRATE_KBPS      2500
+#define VIDEO_BITRATE_KBPS      1000
 
 // Quantizer limits of the H.264 encoder. Range 0 to 51, low = better picture.
 // A lower VIDEO_QP_MAX prevents a blocky picture when there is much motion,

@@ -117,6 +117,11 @@ replace the `CONFIG_CAMERA_OV5647...` lines with the lines for that sensor.
 - The encoder sends the frame directly from the buffer of the camera: no copy of the raw
   picture.
 - The amplifier is only on while audio plays.
+- The answer does not offer packet retransmission (NACK). On the board, a lost packet
+  started a large quantity of retransmissions on the Wi-Fi link, which caused more lost
+  packets. A lost packet is repaired by the next key frame.
+- While go2rtc is connected, the log shows a statistics line each 10 seconds: sent video
+  frames, bitrate, largest frame and send errors.
 
 ## Tests
 
@@ -156,6 +161,7 @@ Not verified, because no hardware was available:
 | Wi-Fi does not start, RPC timeouts in the log | The firmware of the ESP32-C6 is too old for the `esp_hosted` version of this project. Update the ESP32-C6 firmware (see the ESP-Hosted documentation), or set a version of `espressif/esp_hosted` in `main/idf_component.yml` that agrees with it |
 | `Cannot init the camera` | Camera cable or sensor type. The log of `esp_cam_sensor` shows the sensors that it looked for |
 | `The sensor has no mode ...` | `VIDEO_WIDTH` and `VIDEO_HEIGHT` must be a mode from the list in the log |
-| Picture stops for a short time when there is much motion | Decrease `VIDEO_BITRATE_KBPS` or `VIDEO_FPS`, or examine the Wi-Fi signal |
+| Picture stops or lags when there is motion | Examine the Wi-Fi signal first: `ping` to the camera must show no loss and a few ms. `SDIO aggr: no slave credits` in the log shows that the ESP32-C6 cannot send the data. Then decrease `VIDEO_BITRATE_KBPS` or the resolution |
+| The frame rate is lower than `VIDEO_FPS` | In low light the sensor increases the exposure time and gives fewer frames. The statistics line in the log shows the frame rate |
 | Voice from the door is weak or distorted | `MIC_GAIN_DB` |
 | The person at the door is not audible while you speak | Decrease `ECHO_DUCK_DB`, or increase `ECHO_DUCK_THRESHOLD` |

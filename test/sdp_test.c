@@ -86,6 +86,8 @@ static void test_go2rtc(void)
     expect(section(answer, 0), "a=mid:0", 1);
     expect(section(answer, 0), "a=sendonly", 1);
     expect(section(answer, 0), "a=ssrc:1 cname:webrtc-h264", 1);
+    expect(section(answer, 0), "a=rtcp-fb:96 nack", 0);
+    expect(section(answer, 0), "a=rtcp-fb:96 nack pli", 1);
     expect(section(answer, 1), "m=audio 9 UDP/TLS/RTP/SAVPF 8", 1);
     expect(section(answer, 1), "a=mid:1", 1);
     expect(section(answer, 1), "a=sendonly", 1);

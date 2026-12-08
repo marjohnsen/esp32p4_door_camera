@@ -15,6 +15,8 @@
 #include "settings.h"
 #include "signaling.h"
 
+#define STATS_PERIOD_S 10
+
 static const char *TAG = "webrtc";
 
 typedef struct {
@@ -28,6 +30,13 @@ static SemaphoreHandle_t s_lock;   // Guards the change of s_connected and the m
 static webrtc_media_t    s_media;
 static sdp_ctx_t         s_sdp;
 static volatile bool     s_connected;
+
+// Counters for the statistics line in the log. They are only for diagnosis,
+// thus a lost count because of two tasks is acceptable.
+static struct {
+    uint32_t video_frames, video_bytes, video_max, video_errors;
+    uint32_t audio_frames, audio_errors;
+} s_stats;
 
 // Called from loop_task() (state of esp_peer) and from signaling_task() (new offer).
 static void set_connected(bool connected)
@@ -138,11 +147,29 @@ static void signaling_task(void *arg)
     }
 }
 
+static void log_stats(void)
+{
+    ESP_LOGI(TAG, "Sent in %d s: video %u frames, %u kbit/s, largest frame %u bytes, %u errors; "
+             "audio %u frames, %u errors", STATS_PERIOD_S,
+             (unsigned)s_stats.video_frames, (unsigned)(s_stats.video_bytes / (125 * STATS_PERIOD_S)),
+             (unsigned)s_stats.video_max, (unsigned)s_stats.video_errors,
+             (unsigned)s_stats.audio_frames, (unsigned)s_stats.audio_errors);
+    memset(&s_stats, 0, sizeof(s_stats));
+}
+
 static void loop_task(void *arg)
 {
+    TickType_t last_stats = xTaskGetTickCount();
+
     while (true) {
         esp_peer_main_loop(s_peer);
         vTaskDelay(pdMS_TO_TICKS(10));
+        if (xTaskGetTickCount() - last_stats >= pdMS_TO_TICKS(STATS_PERIOD_S * 1000)) {
+            last_stats = xTaskGetTickCount();
+            if (s_connected) {
+                log_stats();
+            }
+        }
     }
 }
 
@@ -160,7 +187,10 @@ void webrtc_send_video(uint8_t *h264, size_t size, uint32_t pts_ms)
 {
     if (s_connected) {
         esp_peer_video_frame_t frame = { .pts = pts_ms, .data = h264, .size = size };
-        esp_peer_send_video(s_peer, &frame);
+        s_stats.video_errors += esp_peer_send_video(s_peer, &frame) != ESP_PEER_ERR_NONE;
+        s_stats.video_frames++;
+        s_stats.video_bytes += size;
+        s_stats.video_max = size > s_stats.video_max ? size : s_stats.video_max;
     }
 }
 
@@ -168,7 +198,8 @@ void webrtc_send_audio(uint8_t *alaw, size_t size, uint32_t pts_ms)
 {
     if (s_connected) {
         esp_peer_audio_frame_t frame = { .pts = pts_ms, .data = alaw, .size = size };
-        esp_peer_send_audio(s_peer, &frame);
+        s_stats.audio_errors += esp_peer_send_audio(s_peer, &frame) != ESP_PEER_ERR_NONE;
+        s_stats.audio_frames++;
     }
 }
 
