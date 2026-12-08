@@ -1,9 +1,9 @@
 CONFIG_IDF_TARGET="esp32p4"
 
-# ESP32-P4 chip revision. ESP-IDF builds for revision 3.x or for the older
-# revisions, not for both. This line selects the older revisions (0.x, 1.x).
-# Delete it if the boot log shows that the chip revision is not supported.
-CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+# ESP32-P4 chip revision. ESP-IDF builds for revision 3.x (the default) or for
+# the older revisions, not for both. For a chip with revision 0.x or 1.x, add
+# this line and delete the file sdkconfig:
+# CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
 
 # Flash and PSRAM of the Waveshare ESP32-P4-WIFI6
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y

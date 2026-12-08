@@ -49,9 +49,9 @@ The log shows the go2rtc source when Wi-Fi is connected:
 I (5321) wifi: Connected. go2rtc source: webrtc:ws://192.168.1.50:80/api/ws
 ```
 
-`sdkconfig.defaults` selects ESP32-P4 chip revisions 0.x and 1.x. If the boot log shows
-that the chip revision is not supported, delete the line
-`CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`, delete the file `sdkconfig`, and build again.
+The build is for ESP32-P4 chip revision 3.x. If the boot log shows that the chip revision
+is not supported (revision 0.x or 1.x), add the line `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`
+to `sdkconfig.defaults`, delete the file `sdkconfig`, and build again.
 
 ## go2rtc
 
