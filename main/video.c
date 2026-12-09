@@ -9,6 +9,7 @@
 #include "esp_video_init.h"
 #include "esp_video_ioctl.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "linux/videodev2.h"
@@ -22,6 +23,7 @@
 #include <sys/time.h>
 
 #define CAM_BUFFERS 2
+#define ENCODED_BUFFERS 2
 #define MIN_REFRESH_INTERVAL_MS 250
 
 _Static_assert(VIDEO_BITRATE_KBPS >= 25 && VIDEO_BITRATE_KBPS <= 25000,
@@ -30,8 +32,9 @@ _Static_assert(VIDEO_QP_MIN >= 0 && VIDEO_QP_MIN <= VIDEO_QP_MAX &&
                    VIDEO_QP_MAX <= 51,
                "VIDEO_QP_MIN and VIDEO_QP_MAX must be 0 to 51, and "
                "VIDEO_QP_MIN must not be larger than VIDEO_QP_MAX");
-_Static_assert(VIDEO_FPS >= 1 && VIDEO_KEYFRAME_SECONDS >= 1,
-               "VIDEO_FPS and VIDEO_KEYFRAME_SECONDS must be 1 or more");
+_Static_assert(VIDEO_FPS_DENOMINATOR > 0 && VIDEO_FPS_NUMERATOR >= VIDEO_FPS_DENOMINATOR &&
+                   VIDEO_FPS_NUMERATOR <= 255U * VIDEO_FPS_DENOMINATOR && VIDEO_KEYFRAME_SECONDS >= 1,
+               "Invalid video frame rate or keyframe interval");
 
 #define IOCTL_OR_FAIL(fd, cmd, arg, msg)                                       \
   ESP_RETURN_ON_FALSE(ioctl(fd, cmd, arg) == 0, ESP_FAIL, TAG, msg)
@@ -42,13 +45,13 @@ static int s_cam_fd = -1;
 static uint8_t *s_cam_buf[CAM_BUFFERS]; // Raw frames of the camera
 static esp_h264_enc_handle_t s_encoder;
 static esp_h264_enc_param_hw_handle_t s_params;
-static esp_h264_enc_out_frame_t s_output;
-static uint32_t s_fps;
-static TaskHandle_t s_sender;
-static SemaphoreHandle_t s_output_free;
+static esp_h264_enc_out_frame_t s_outputs[ENCODED_BUFFERS];
+static struct v4l2_fract s_frame_period;
+static QueueHandle_t s_free_outputs;
+static QueueHandle_t s_ready_outputs;
 static atomic_bool s_refresh_requested;
-// Protected by ownership of s_output_free.
-static bool s_reference_lost;
+// Accessed only by the capture task.
+static bool s_encoder_needs_idr;
 static uint32_t s_last_idr_ms;
 static TaskHandle_t s_task;
 static SemaphoreHandle_t s_stopped;
@@ -72,11 +75,11 @@ static esp_err_t set_format(int fd, uint32_t type, uint32_t pixelformat) {
   return ioctl(fd, VIDIOC_S_FMT, &format) == 0 ? ESP_OK : ESP_FAIL;
 }
 
-static esp_err_t set_frame_rate(int fd, uint32_t type, uint32_t fps) {
+static esp_err_t set_frame_rate(int fd, uint32_t type, struct v4l2_fract period) {
   struct v4l2_streamparm parm = {
       .type = type,
       .parm.capture = {.capability = V4L2_CAP_TIMEPERFRAME,
-                       .timeperframe = {.numerator = 1, .denominator = fps}},
+                       .timeperframe = period},
   };
   return ioctl(fd, VIDIOC_S_PARM, &parm) == 0 ? ESP_OK : ESP_FAIL;
 }
@@ -130,7 +133,7 @@ static esp_err_t select_sensor_mode(uint32_t *sensor_fps) {
   return ESP_OK;
 }
 
-static esp_err_t camera_open(uint32_t *fps) {
+static esp_err_t camera_open(void) {
   uint32_t sensor_fps = 0;
 
   s_cam_fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDONLY);
@@ -141,21 +144,19 @@ static esp_err_t camera_open(uint32_t *fps) {
       set_format(s_cam_fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_PIX_FMT_YUV420),
       TAG, "Cannot set the camera format");
 
-  // The driver can only drop frames, thus the frame rate must divide the sensor
-  // frame rate.
-  *fps = (uint32_t)VIDEO_FPS < sensor_fps ? (uint32_t)VIDEO_FPS : sensor_fps;
-  while (sensor_fps % *fps != 0) {
-    (*fps)--;
-  }
-  if (*fps != (uint32_t)VIDEO_FPS) {
-    ESP_LOGW(
-        TAG,
-        "Frame rate %d is not possible with %u fps of the sensor, %u is used",
-        VIDEO_FPS, sensor_fps, *fps);
+  s_frame_period = (struct v4l2_fract){.numerator = VIDEO_FPS_DENOMINATOR,
+                                       .denominator = VIDEO_FPS_NUMERATOR};
+  // Preserve the previous round-down behavior for whole-fps requests.
+  if (VIDEO_FPS_DENOMINATOR == 1) {
+    uint32_t fps = VIDEO_FPS_NUMERATOR < sensor_fps ? VIDEO_FPS_NUMERATOR : sensor_fps;
+    while (sensor_fps % fps != 0) {
+      --fps;
+    }
+    s_frame_period.denominator = fps;
   }
   ESP_RETURN_ON_ERROR(
-      set_frame_rate(s_cam_fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, *fps), TAG,
-      "Cannot set the frame rate");
+      set_frame_rate(s_cam_fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, s_frame_period), TAG,
+      "Requested frame interval is not a whole number of sensor periods");
 
   if (VIDEO_FLIP_VERTICAL && set_control(s_cam_fd, V4L2_CTRL_CLASS_USER,
                                          V4L2_CID_VFLIP, 1) != ESP_OK) {
@@ -175,11 +176,12 @@ static esp_err_t camera_open(uint32_t *fps) {
 }
 
 static esp_err_t encoder_open(void) {
-  uint32_t gop = s_fps * VIDEO_KEYFRAME_SECONDS;
+  uint32_t frames = s_frame_period.denominator * VIDEO_KEYFRAME_SECONDS;
+  uint32_t gop = (frames + s_frame_period.numerator / 2) / s_frame_period.numerator;
   const esp_h264_enc_cfg_hw_t encoder_config = {
       .pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY,
       .res = {.width = VIDEO_WIDTH, .height = VIDEO_HEIGHT},
-      .fps = s_fps, .gop = gop > 120 ? 120 : gop,
+      .fps = video_frame_rate(), .gop = gop > 120 ? 120 : gop,
       .rc = {.bitrate = VIDEO_BITRATE_KBPS * 1000,
              .qp_min = VIDEO_QP_MIN, .qp_max = VIDEO_QP_MAX},
   };
@@ -206,16 +208,21 @@ static esp_err_t camera_start(void) {
   return ESP_OK;
 }
 
-// CSI MMAP buffers stay in PSRAM. The hardware encoder reads the ISP output
-// directly, then its one output buffer changes hands between these two tasks.
+// Output pointers move between capture and sender in encode order.
 static void sender_task(void *arg) {
+  bool need_idr = true;
   for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    if (s_run && !webrtc_send_video(s_output.raw_data.buffer, s_output.length,
-                                     s_output.pts)) {
-      s_reference_lost = true;
+    esp_h264_enc_out_frame_t *output;
+    xQueueReceive(s_ready_outputs, &output, portMAX_DELAY);
+    if (s_run && (!need_idr || output->frame_type == ESP_H264_FRAME_TYPE_IDR)) {
+      need_idr = !webrtc_send_video(output->raw_data.buffer, output->length,
+                                    output->pts);
+      if (need_idr) {
+        // Suppress dependent pictures already encoded ahead of the failure.
+        video_request_keyframe();
+      }
     }
-    xSemaphoreGive(s_output_free);
+    xQueueSend(s_free_outputs, &output, portMAX_DELAY);
   }
 }
 
@@ -226,29 +233,30 @@ typedef struct {
 } capture_stats_t;
 
 // Called with exclusive ownership of the output buffer.
-static bool encode_frame(const struct v4l2_buffer *cam, uint32_t pts_ms) {
+static bool encode_frame(const struct v4l2_buffer *cam, uint32_t pts_ms,
+                         esp_h264_enc_out_frame_t *output) {
   bool can_refresh = pts_ms - s_last_idr_ms >= MIN_REFRESH_INTERVAL_MS;
-  if (s_reference_lost && !can_refresh) {
+  if (s_encoder_needs_idr && !can_refresh) {
     return false;
   }
   if (can_refresh && (atomic_exchange(&s_refresh_requested, false) ||
-                      s_reference_lost)) {
+                      s_encoder_needs_idr)) {
     esp_h264_enc_force_idr(&s_params->base);
   }
   esp_h264_enc_in_frame_t input = {
       .raw_data = {.buffer = s_cam_buf[cam->index], .len = cam->bytesused},
       .pts = pts_ms};
-  esp_h264_err_t ret = esp_h264_enc_process(s_encoder, &input, &s_output);
-  if (ret != ESP_H264_ERR_OK || !s_output.length) {
+  esp_h264_err_t ret = esp_h264_enc_process(s_encoder, &input, output);
+  if (ret != ESP_H264_ERR_OK || !output->length) {
     ESP_LOGW(TAG, "Encoder error %d, requesting an IDR", ret);
-    s_reference_lost = true;
+    s_encoder_needs_idr = true;
     return false;
   }
-  if (s_output.frame_type == ESP_H264_FRAME_TYPE_IDR) {
+  if (output->frame_type == ESP_H264_FRAME_TYPE_IDR) {
     s_last_idr_ms = pts_ms;
-    s_reference_lost = false;
+    s_encoder_needs_idr = false;
   }
-  return !s_reference_lost;
+  return !s_encoder_needs_idr;
 }
 
 static bool process_frame(capture_stats_t *stats) {
@@ -271,17 +279,18 @@ static bool process_frame(capture_stats_t *stats) {
   stats->prev_capture_us = now_us;
   stats->captured++;
 
+  esp_h264_enc_out_frame_t *output;
   bool ready = false;
   if (cam.index >= CAM_BUFFERS || cam.bytesused != VIDEO_WIDTH * VIDEO_HEIGHT * 3 / 2) {
     stats->incomplete++;
-  } else if (xSemaphoreTake(s_output_free, 0) == pdTRUE) {
-    ready = encode_frame(&cam, pts_ms);
+  } else if (xQueueReceive(s_free_outputs, &output, 0) == pdTRUE) {
+    ready = encode_frame(&cam, pts_ms, output);
     uint32_t elapsed = esp_timer_get_time() - now_us;
     if (elapsed > stats->max_encode_us) {
       stats->max_encode_us = elapsed;
     }
     if (!ready) {
-      xSemaphoreGive(s_output_free);
+      xQueueSend(s_free_outputs, &output, portMAX_DELAY);
     }
   } else {
     stats->busy++;
@@ -291,7 +300,7 @@ static bool process_frame(capture_stats_t *stats) {
   bool queued = ioctl(s_cam_fd, VIDIOC_QBUF, &cam) == 0;
   if (ready) {
     stats->encoded++;
-    xTaskNotifyGive(s_sender);
+    xQueueSend(s_ready_outputs, &output, portMAX_DELAY);
   }
   if (now_us - stats->window_us >= 10000000) {
     ESP_LOGI(TAG, "10 s: dequeued %u, encoder output busy %u, encoded %u, incomplete %u, "
@@ -310,9 +319,13 @@ static void video_task(void *arg) {
   while (true) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     atomic_store(&s_refresh_requested, false);
-    s_reference_lost = false;
+    s_encoder_needs_idr = false;
     s_last_idr_ms = 0;
     if (encoder_open() == ESP_OK) {
+      for (size_t i = 0; i < ENCODED_BUFFERS; ++i) {
+        esp_h264_enc_out_frame_t *output = &s_outputs[i];
+        xQueueSend(s_free_outputs, &output, portMAX_DELAY);
+      }
       if (camera_start() == ESP_OK) {
         capture_stats_t stats = {.window_us = esp_timer_get_time()};
         while (s_run && process_frame(&stats)) {
@@ -320,11 +333,13 @@ static void video_task(void *arg) {
       }
       int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
       ioctl(s_cam_fd, VIDIOC_STREAMOFF, &type);
-      // Drain the in-flight send before ending this session.
-      xSemaphoreTake(s_output_free, portMAX_DELAY);
+      // Collect all outputs before the next session can reuse them.
+      for (size_t i = 0; i < ENCODED_BUFFERS; ++i) {
+        esp_h264_enc_out_frame_t *output;
+        xQueueReceive(s_free_outputs, &output, portMAX_DELAY);
+      }
       esp_h264_enc_close(s_encoder);
       esp_h264_enc_del(s_encoder);
-      xSemaphoreGive(s_output_free);
     } else {
       ESP_LOGE(TAG, "Cannot open the hardware H.264 encoder");
     }
@@ -332,7 +347,10 @@ static void video_task(void *arg) {
   }
 }
 
-uint32_t video_frame_rate(void) { return s_fps; }
+uint32_t video_frame_rate(void) {
+  return (s_frame_period.denominator + s_frame_period.numerator / 2) /
+         s_frame_period.numerator;
+}
 
 void video_request_keyframe(void) { atomic_store(&s_refresh_requested, true); }
 
@@ -359,22 +377,26 @@ esp_err_t video_init(i2c_master_bus_handle_t i2c_bus) {
   const esp_video_init_config_t config = {.csi = &csi_config};
   ESP_RETURN_ON_ERROR(esp_video_init(&config), TAG,
                       "Cannot init the camera. Check the camera cable");
-  ESP_RETURN_ON_ERROR(camera_open(&s_fps), TAG, "Camera setup failed");
-  s_output.raw_data.buffer = esp_h264_aligned_malloc(
-      64, 1, VIDEO_WIDTH * VIDEO_HEIGHT * 3 / 2, &s_output.raw_data.len,
-      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  ESP_RETURN_ON_FALSE(s_output.raw_data.buffer, ESP_ERR_NO_MEM, TAG,
-                      "Cannot allocate the H.264 output buffer");
-  ESP_LOGI(TAG, "%dx%d, %u fps, %d kbit/s", VIDEO_WIDTH, VIDEO_HEIGHT, s_fps,
+  ESP_RETURN_ON_ERROR(camera_open(), TAG, "Camera setup failed");
+  for (size_t i = 0; i < ENCODED_BUFFERS; ++i) {
+    esp_h264_enc_out_frame_t *output = &s_outputs[i];
+    output->raw_data.buffer = esp_h264_aligned_malloc(
+        64, 1, VIDEO_WIDTH * VIDEO_HEIGHT * 3 / 2, &output->raw_data.len,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ESP_RETURN_ON_FALSE(output->raw_data.buffer, ESP_ERR_NO_MEM, TAG,
+                        "Cannot allocate the H.264 output buffer");
+  }
+  ESP_LOGI(TAG, "%dx%d, %u/%u fps, %d kbit/s", VIDEO_WIDTH, VIDEO_HEIGHT,
+           (unsigned)s_frame_period.denominator, (unsigned)s_frame_period.numerator,
            VIDEO_BITRATE_KBPS);
 
   s_stopped = xSemaphoreCreateBinary();
-  s_output_free = xSemaphoreCreateBinary();
-  ESP_RETURN_ON_FALSE(s_stopped && s_output_free, ESP_ERR_NO_MEM, TAG,
-                      "Cannot create video semaphores");
-  xSemaphoreGive(s_output_free);
+  s_free_outputs = xQueueCreate(ENCODED_BUFFERS, sizeof(esp_h264_enc_out_frame_t *));
+  s_ready_outputs = xQueueCreate(ENCODED_BUFFERS, sizeof(esp_h264_enc_out_frame_t *));
+  ESP_RETURN_ON_FALSE(s_stopped && s_free_outputs && s_ready_outputs,
+                      ESP_ERR_NO_MEM, TAG, "Cannot create video queues or semaphore");
   ESP_RETURN_ON_FALSE(
-      xTaskCreate(sender_task, "video_tx", 6 * 1024, NULL, 9, &s_sender) ==
+      xTaskCreate(sender_task, "video_tx", 6 * 1024, NULL, 9, NULL) ==
           pdPASS &&
           xTaskCreatePinnedToCore(video_task, "video", 8 * 1024, NULL, 10,
                                   &s_task, 0) == pdPASS,

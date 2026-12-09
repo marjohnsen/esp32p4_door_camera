@@ -12,7 +12,7 @@ void video_start(void);
 // Stop the capture. Returns when no more frames are sent.
 void video_stop(void);
 
-// Effective capture/encoder rate after selecting a sensor frame divisor.
+// Nearest whole-fps hint for the encoder and WebRTC APIs.
 uint32_t video_frame_rate(void);
 
 // Request an IDR with in-band SPS/PPS on the capture task.

@@ -1,0 +1,46 @@
+--- a/esp_video_device_common.c
++++ b/esp_video_device_common.c
+@@ -804,23 +804,15 @@
+         return ESP_ERR_INVALID_ARG;
+     }
+ 
+-    if (cp->timeperframe.numerator != 1) {
+-        ESP_LOGE(TAG, "numerator=%" PRIu32 " is invalid", cp->timeperframe.numerator);
++    /* The ISR delivers one of every skip_frames sensor frames. V4L2
++     * expresses the requested period as a fraction of a second. */
++    uint64_t sensor_periods = (uint64_t)sensor_format->fps * cp->timeperframe.numerator;
++    uint32_t denominator = cp->timeperframe.denominator;
++    if (!sensor_periods || !denominator || sensor_periods % denominator ||
++            sensor_periods / denominator > UINT16_MAX) {
+         return ESP_ERR_INVALID_ARG;
+     }
+-
+-    if (cp->timeperframe.denominator == 0) {
+-        ESP_LOGE(TAG, "denominator=%" PRIu32 " is invalid", cp->timeperframe.denominator);
+-        return ESP_ERR_INVALID_ARG;
+-    }
+-
+-    if ((cp->timeperframe.denominator > sensor_format->fps) ||
+-            (sensor_format->fps % cp->timeperframe.denominator != 0)) {
+-        ESP_LOGE(TAG, "denominator=%" PRIu32 " is invalid", cp->timeperframe.denominator);
+-        return ESP_ERR_INVALID_ARG;
+-    }
+-
+-    param->skip_frames = sensor_format->fps / cp->timeperframe.denominator;
++    param->skip_frames = sensor_periods / denominator;
+     ESP_LOGD(TAG, "skip_frames=%d", param->skip_frames);
+ 
+     return ESP_OK;
+@@ -841,7 +833,11 @@
+     cp->timeperframe.numerator = 1;
+     cp->timeperframe.denominator = sensor_format->fps;
+     if (param->skip_frames > 0) {
+-        cp->timeperframe.denominator /= param->skip_frames;
++        if (sensor_format->fps % param->skip_frames == 0) {
++            cp->timeperframe.denominator /= param->skip_frames;
++        } else {
++            cp->timeperframe.numerator = param->skip_frames;
++        }
+     }
+ 
+     return ESP_OK;

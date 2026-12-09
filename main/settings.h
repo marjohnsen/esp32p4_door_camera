@@ -12,14 +12,14 @@
 #define VIDEO_WIDTH 1280
 #define VIDEO_HEIGHT 960
 
-// Frame rate that is encoded and sent. The driver drops sensor frames, thus
-// the value must divide the sensor frame rate (30 -> 30, 15, 10, 6, 5 ...).
-// A value that does not divide it is decreased to the nearest value that does.
-#define VIDEO_FPS 30
+// Nominal capture rate. 45/2 delivers every second frame of the 45 fps mode.
+// Fractional rates must correspond to an integer number of sensor periods.
+#define VIDEO_FPS_NUMERATOR 45
+#define VIDEO_FPS_DENOMINATOR 2
 
 // Target bitrate of the H.264 encoder. Range 25 to 25000 kbit/s.
 // This is the primary picture quality parameter.
-#define VIDEO_BITRATE_KBPS 4000
+#define VIDEO_BITRATE_KBPS 3000
 
 // Quantizer limits of the H.264 encoder. Range 0 to 51, low = better picture.
 // A lower VIDEO_QP_MAX prevents a blocky picture when there is much motion,
@@ -30,7 +30,7 @@
 // Time between key frames, in seconds. A new viewer must wait for a key
 // frame, thus a small value gives a fast stream start. A large value gives
 // a better picture for the same bitrate.
-#define VIDEO_KEYFRAME_SECONDS 1
+#define VIDEO_KEYFRAME_SECONDS 3
 
 // Set to 1 if the camera is installed upside down or shows a mirror image.
 #define VIDEO_FLIP_VERTICAL 0
@@ -50,7 +50,7 @@
 #define MIC_HIGHPASS_HZ 120
 
 // Speaker volume. Range 0 to 100.
-#define SPEAKER_VOLUME 80
+#define SPEAKER_VOLUME 100
 
 // Echo suppression. While the speaker plays sound, the microphone signal is
 // decreased by this value in dB. Thus the person in Home Assistant does not

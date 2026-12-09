@@ -76,7 +76,7 @@ build and flash again.
 | Parameter | Function |
 | --- | --- |
 | `VIDEO_WIDTH`, `VIDEO_HEIGHT` | Resolution. Selects the sensor mode |
-| `VIDEO_FPS` | Frame rate that is encoded and sent |
+| `VIDEO_FPS_NUMERATOR`, `VIDEO_FPS_DENOMINATOR` | Nominal capture rate. 45/2 takes every second frame of the 45 fps sensor mode |
 | `VIDEO_BITRATE_KBPS` | Bitrate of the H.264 encoder, the primary picture quality parameter |
 | `VIDEO_QP_MIN`, `VIDEO_QP_MAX` | Quantizer limits of the H.264 encoder |
 | `VIDEO_KEYFRAME_SECONDS` | Time between key frames. A viewer must wait for a key frame |
@@ -117,9 +117,10 @@ replace the `CONFIG_CAMERA_OV5647...` lines with the lines for that sensor.
   reply from go2rtc.
 - The ISP writes packed YUV420 into two CSI buffers in PSRAM. The P4 hardware
   encoder reads the dequeued buffer directly. The capture task returns it to CSI
-  as soon as the encoder finishes. The sender owns one aligned encoded buffer
-  until packetization completes. While it is busy, capture returns raw frames
-  to CSI before encoding, preserving the decoder's reference chain.
+  as soon as the encoder finishes. Two aligned H.264 buffers let the encoder
+  write the next picture while the sender paces the previous one. If both
+  buffers are busy, capture returns the raw frame to CSI before encoding,
+  preserving the decoder's reference chain.
 - A fresh encoder starts each session with SPS, PPS and IDR. It repeats them
   every GOP and on negotiated RTCP PLI feedback. Requests are coalesced for
   250 ms. A local send failure triggers an independent picture before the next
@@ -130,7 +131,7 @@ replace the `CONFIG_CAMERA_OV5647...` lines with the lines for that sensor.
   short mutex because the locked libSRTP clones share cipher and HMAC state.
   Generic NACK reuses the peer's encrypted packet history, with two retries per
   packet and a repair budget of one quarter of the encoder target bitrate.
-- The build applies two source patches to copies of the locked dependencies.
+- The build applies source patches to copies of the locked dependencies.
   The hardware encoder's frame-level feedback uses the latest picture size and
   bounded bitrate debt to select the next QP. ESP-Hosted gives each bulk SDIO
   aggregate a 65 ms credit wait budget. The C6 can hold both receive descriptors
@@ -220,6 +221,6 @@ The probe takes the camera's single peer slot during the test.
 | `Cannot init the camera` | Camera cable or sensor type. The log of `esp_cam_sensor` shows the sensors that it looked for |
 | `The sensor has no mode ...` | `VIDEO_WIDTH` and `VIDEO_HEIGHT` must be a mode from the list in the log |
 | Picture stops or lags when there is motion | Compare encoder time, peak dequeue-to-UDP age, SDIO `credit_stall` and receiver sequence gaps. A rising `credit_stall` means the host discarded aggregates while waiting for the C6. |
-| The frame rate is lower than `VIDEO_FPS` | In low light the sensor increases the exposure time and gives fewer frames. The statistics line in the log shows the frame rate |
+| The frame rate is lower than the configured capture rate | In low light the sensor increases the exposure time and gives fewer frames. The statistics line in the log shows the frame rate |
 | Voice from the door is weak or distorted | `MIC_GAIN_DB` |
 | The person at the door is not audible while you speak | Decrease `ECHO_DUCK_DB`, or increase `ECHO_DUCK_THRESHOLD` |
