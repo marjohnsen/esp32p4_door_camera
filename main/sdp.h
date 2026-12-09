@@ -24,6 +24,7 @@ typedef enum {
 // Media sections of the offer, in the sequence of the offer.
 typedef struct {
     int count;
+    unsigned char video_feedback[129]; // Indexed by RTP PT (128 = wildcard).
     struct {
         sdp_media_type_t type;
         char             mid[SDP_MID_LEN];

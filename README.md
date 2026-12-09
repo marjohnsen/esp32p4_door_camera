@@ -104,7 +104,8 @@ replace the `CONFIG_CAMERA_OV5647...` lines with the lines for that sensor.
 | `signaling.c` | WebSocket server at `/api/ws` with the signaling messages of go2rtc |
 | `sdp.c` | Adapts the SDP offer and answer between go2rtc and `esp_peer` |
 | `webrtc.c` | WebRTC session with `esp_peer` |
-| `video.c` | Camera and H.264 hardware encoder (V4L2 interface of `esp_video`) |
+| `video.c` | CSI/ISP capture through V4L2, native P4 H.264 encoder and buffer ownership |
+| `peer_transport.c` | Serializes SRTP protection and paces outgoing H.264 datagrams and repairs |
 | `audio.c` | INMP441 microphone, ES8311 speaker, G.711, echo suppression |
 
 - go2rtc always sends the offer. Each offer starts a new session and replaces the current
@@ -114,14 +115,32 @@ replace the `CONFIG_CAMERA_OV5647...` lines with the lines for that sensor.
   the two directions, and writes the answer with the three sections that go2rtc requires.
 - The session stops when go2rtc closes it, or after approximately 30 seconds without a
   reply from go2rtc.
-- The encoder sends the frame directly from the buffer of the camera: no copy of the raw
-  picture.
+- The ISP writes packed YUV420 into two CSI buffers in PSRAM. The P4 hardware
+  encoder reads the dequeued buffer directly. The capture task returns it to CSI
+  as soon as the encoder finishes. The sender owns one aligned encoded buffer
+  until packetization completes. While it is busy, capture returns raw frames
+  to CSI before encoding, preserving the decoder's reference chain.
+- A fresh encoder starts each session with SPS, PPS and IDR. It repeats them
+  every GOP and on negotiated RTCP PLI feedback. Requests are coalesced for
+  250 ms. A local send failure triggers an independent picture before the next
+  predicted frame. The 90 kHz RTP video clock follows monotonic capture-dequeue
+  time. The CSI driver leaves the V4L2 hardware timestamp empty.
+- Video UDP writes are paced at 8 Mbit/s with two datagrams of initial credit.
+  PCMA and signaling bypass the video pacer. SRTP and SRTCP protection share a
+  short mutex because the locked libSRTP clones share cipher and HMAC state.
+  Generic NACK reuses the peer's encrypted packet history, with two retries per
+  packet and a repair budget of one quarter of the encoder target bitrate.
+- The build applies two source patches to copies of the locked dependencies.
+  The hardware encoder's frame-level feedback uses the latest picture size and
+  bounded bitrate debt to select the next QP. ESP-Hosted gives each bulk SDIO
+  aggregate a 65 ms credit wait budget. The C6 can hold both receive descriptors
+  while submitting Wi-Fi frames. The original 12 ms budget discarded the
+  aggregate after the UDP sender had already returned success.
+- The ten-second logs report capture delivery, skipped raw frames, encoder time,
+  dequeue-to-UDP age, retransmissions and SDIO aggregate credit timeouts.
+  A socket write measures handoff to the P4 stack. Receiver timing includes
+  Wi-Fi and the go2rtc relay.
 - The amplifier is only on while audio plays.
-- The answer does not offer packet retransmission (NACK). On the board, a lost packet
-  started a large quantity of retransmissions on the Wi-Fi link, which caused more lost
-  packets. A lost packet is repaired by the next key frame.
-- While go2rtc is connected, the log shows a statistics line each 10 seconds: sent video
-  frames, bitrate, largest frame and send errors.
 
 ## Tests
 
@@ -143,15 +162,54 @@ What was verified, and how:
 | The check of the Home Assistant integration finds the talkback channel | `async_has_talkback()` of the integration with the same setup |
 | New offer during a session, go2rtc stops during a session or during the handshake, 100 sessions in sequence | Same setup |
 
-Not verified, because no hardware was available:
+### Physical board measurements
 
-- Camera, H.264 encoder, microphone, speaker and Wi-Fi on the Waveshare board
-  (`video.c`, `audio.c`, `wifi.c`). The code builds, but it was not run.
-- Picture quality, sound quality and the default values in `settings.h`.
-- Echo suppression with a real speaker and microphone.
-- The pins of the board on real hardware. The values agree with the Waveshare
-  `esp32_p4_platform` board support package, which the ESP32-P4-WIFI6 documentation
-  refers to.
+The OV5647 used 1280×960 RAW10 binning, the encoder used a 2 Mbit/s target and
+QP limits 10–45, and both ESP-Hosted processors reported version 3.1.0. For
+isolation, a temporary firmware captured 90 consecutive encoder outputs before
+RTP. All 90 decoded with FFmpeg's strict error handling. The raw sample
+contained a 145 KB predicted frame. The slice QP repeatedly swung from the
+low twenties to 45. With corrected rate control, the predicted frames in a
+60-second stationary-scene run had a 16.1 KB median and an 18.3 KB maximum.
+
+| Measurement through camera-side go2rtc 1.10.0 | Original stream, 40 s | Updated stream, 150 s |
+| --- | ---: | ---: |
+| Delivered video frames/s | 11.59 | 14.33 |
+| Missing original RTP sequences | 71 of 6,580 | 0 of 29,228 |
+| Frame arrival gap, median / p95 / p99 | 78 / 158 / 210 ms | 70 / 87 / 91 ms |
+| Longest frame arrival gap | 269 ms | 420 ms |
+
+A separate 135-second recording using the integration's RTSP URL decoded 1,911
+frames with FFmpeg in strict mode. Six joins to the preloaded stream received
+SPS, PPS and a complete IDR within 0.12–1.06 s of PLAY. The firmware preserved
+capture timing through a 246 KB frame by skipping raw frames while the output
+buffer was busy. Peak dequeue-to-UDP time for that frame was 277 ms. These
+measurements use the local LAN. A separate run saw a 1.53 s arrival gap on
+the monitoring workstation with continuous RTP timestamps and sequence numbers,
+followed by a burst of delayed frames. Display latency and acoustic quality
+were outside these measurements.
+
+With an instrumented P4 withholding SDIO transmit credits for 250 ms, the
+driver discarded three aggregates. Capture still dequeued 144 frames in
+the affected ten-second window. Two raw frames were skipped and one video
+send failed. The receiver saw a maximum 285 ms arrival gap and subsequently
+received complete IDRs. The flashed production firmware excludes the fault.
+
+To check the integration URL with FFmpeg, capture the incoming byte stream and
+decode it with strict error handling. A viewer joining a preloaded stream can
+see predicted slices until the next SPS/PPS/IDR.
+
+```sh
+ffmpeg -rtsp_transport tcp -i 'rtsp://HOST:8554/doorbell?backchannel=1&pkt_size=1300' \
+  -t 60 -map 0:v:0 -c copy capture.h264
+ffmpeg -v warning -xerror -err_detect explode -i capture.h264 -f null -
+```
+
+For a repeatable packet-loss test, use the independent WebRTC receiver in
+[`test/srtp_probe.py`](test/srtp_probe.py). Its header lists the Python versions,
+dependencies and invocation. It drops selected ciphertext packets, records
+actual NACK requests and checks whether the returned sequence authenticates.
+The probe takes the camera's single peer slot during the test.
 
 ## Troubleshooting
 
@@ -161,7 +219,7 @@ Not verified, because no hardware was available:
 | Wi-Fi does not start, RPC timeouts in the log | The firmware of the ESP32-C6 is too old for the `esp_hosted` version of this project. Update the ESP32-C6 firmware (see the ESP-Hosted documentation), or set a version of `espressif/esp_hosted` in `main/idf_component.yml` that agrees with it |
 | `Cannot init the camera` | Camera cable or sensor type. The log of `esp_cam_sensor` shows the sensors that it looked for |
 | `The sensor has no mode ...` | `VIDEO_WIDTH` and `VIDEO_HEIGHT` must be a mode from the list in the log |
-| Picture stops or lags when there is motion | Examine the Wi-Fi signal first: `ping` to the camera must show no loss and a few ms. `SDIO aggr: no slave credits` in the log shows that the ESP32-C6 cannot send the data. Then decrease `VIDEO_BITRATE_KBPS` or the resolution |
+| Picture stops or lags when there is motion | Compare encoder time, peak dequeue-to-UDP age, SDIO `credit_stall` and receiver sequence gaps. A rising `credit_stall` means the host discarded aggregates while waiting for the C6. |
 | The frame rate is lower than `VIDEO_FPS` | In low light the sensor increases the exposure time and gives fewer frames. The statistics line in the log shows the frame rate |
 | Voice from the door is weak or distorted | `MIC_GAIN_DB` |
 | The person at the door is not audible while you speak | Decrease `ECHO_DUCK_DB`, or increase `ECHO_DUCK_THRESHOLD` |

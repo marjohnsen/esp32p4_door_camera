@@ -41,22 +41,47 @@ static bool has_prefix(const char *s, size_t len, const char *prefix)
     return len >= n && memcmp(s, prefix, n) == 0;
 }
 
-// True if the line is "a=rtcp-fb:<payload type> nack": the offer of packet
-// retransmission. "nack pli" (key frame request) is a different line.
-static bool is_nack_feedback(const char *s, size_t len)
-{
-    size_t n = len;
-    while (n > 0 && (s[n - 1] == '\r' || s[n - 1] == '\n')) {
-        n--;
-    }
-    return has_prefix(s, len, "a=rtcp-fb:") && n > 5 && memcmp(s + n - 5, " nack", 5) == 0;
-}
-
 // True if the line is exactly `attr`, without a value.
 static bool is_attr(const char *s, size_t len, const char *attr)
 {
     size_t n = strlen(attr);
     return has_prefix(s, len, attr) && (len == n || s[n] == '\r' || s[n] == '\n');
+}
+
+// esp_peer advertises additional feedback modes unconditionally. The sender
+// implements generic NACK and PLI. RFC 4585 requires the answer to select
+// feedback from the offer for the same payload type (or its wildcard).
+enum { FB_NACK = 1, FB_PLI = 2, FB_ANY_PT = 128 };
+
+static unsigned feedback(const char *s, size_t len, unsigned *pt)
+{
+    const char *end = s + len;
+    if (!has_prefix(s, len, "a=rtcp-fb:")) {
+        return 0;
+    }
+    s += sizeof("a=rtcp-fb:") - 1;
+    if (s < end && *s == '*') {
+        *pt = FB_ANY_PT;
+        s++;
+    } else {
+        if (s == end || *s < '0' || *s > '9') {
+            return 0;
+        }
+        *pt = 0;
+        while (s < end && *s >= '0' && *s <= '9') {
+            *pt = *pt * 10 + (*s++ - '0');
+            if (*pt >= FB_ANY_PT) {
+                return 0;
+            }
+        }
+    }
+    if (s == end || *s++ != ' ') {
+        return 0;
+    }
+    if (is_attr(s, end - s, "nack")) {
+        return FB_NACK;
+    }
+    return is_attr(s, end - s, "nack pli") ? FB_PLI : 0;
 }
 
 static char direction_of(const char *s, size_t len)
@@ -146,16 +171,22 @@ static void copy_session(out_t *out, const char *sdp, const layout_t *layout, co
 
 // Copies a media section. If mid or dir is not NULL, it replaces the value in
 // the section. If strip_source is true, the lines that identify the sender
-// and the ICE candidates are removed. If strip_nack is true, the offer of
-// packet retransmission is removed.
+// and the ICE candidates are removed.
 static void copy_media(out_t *out, const media_t *m, const char *mid, const char *dir, bool strip_source,
-                       bool strip_nack)
+                       const sdp_ctx_t *answer_ctx)
 {
     bool dir_done = false;
 
     for (const char *s = m->start; s < m->end;) {
         size_t len = line_len(s, m->end);
-        if (mid && has_prefix(s, len, "a=mid:")) {
+        if (answer_ctx && has_prefix(s, len, "a=rtcp-fb:")) {
+            unsigned pt = 0;
+            unsigned mode = feedback(s, len, &pt);
+            if (m->video && mode &&
+                (mode & (answer_ctx->video_feedback[pt] | answer_ctx->video_feedback[FB_ANY_PT]))) {
+                out_add(out, s, len);
+            }
+        } else if (mid && has_prefix(s, len, "a=mid:")) {
             out_line(out, "a=mid:", mid);
         } else if (dir && direction_of(s, len)) {
             out_line(out, "a=", dir);
@@ -163,8 +194,6 @@ static void copy_media(out_t *out, const media_t *m, const char *mid, const char
         } else if (strip_source && (has_prefix(s, len, "a=ssrc") || has_prefix(s, len, "a=msid:") ||
                                     has_prefix(s, len, "a=candidate:") ||
                                     has_prefix(s, len, "a=end-of-candidates"))) {
-            // Removed
-        } else if (strip_nack && is_nack_feedback(s, len)) {
             // Removed
         } else {
             out_add(out, s, len);
@@ -205,6 +234,17 @@ char *sdp_offer_for_peer(const char *offer, sdp_ctx_t *ctx)
         strcpy(ctx->media[i].mid, m->mid);
         audio_count += m->audio;
         video_count += m->video;
+        if (m->video) {
+            for (const char *s = m->start; s < m->end;) {
+                size_t len = line_len(s, m->end);
+                unsigned pt = 0;
+                unsigned mode = feedback(s, len, &pt);
+                if (mode) {
+                    ctx->video_feedback[pt] |= mode;
+                }
+                s += len;
+            }
+        }
         // "recvonly" in the offer: the remote side receives, the camera sends.
         if (m->audio && m->dir == 'r') {
             mic = i;
@@ -245,8 +285,7 @@ char *sdp_offer_for_peer(const char *offer, sdp_ctx_t *ctx)
             continue;
         }
         snprintf(mid, sizeof(mid), "%d", index++);
-        copy_media(&out, &layout.media[i], mid, ctx->media[i].type == SDP_MEDIA_AUDIO_TALK ? "sendrecv" : NULL, false,
-                   false);
+        copy_media(&out, &layout.media[i], mid, ctx->media[i].type == SDP_MEDIA_AUDIO_TALK ? "sendrecv" : NULL, false, NULL);
     }
     return out.buf;
 }
@@ -268,11 +307,6 @@ char *sdp_answer_for_remote(const char *answer, const sdp_ctx_t *ctx)
         }
     }
 
-    // The answer does not offer packet retransmission (NACK). On the Wi-Fi
-    // link of the ESP32-P4 (SDIO to the ESP32-C6), a lost packet started a
-    // large quantity of retransmissions, which caused more lost packets.
-    // Without NACK, a lost packet is repaired by the next key frame.
-    //
     // The sections are written in the sequence and with the mid values of
     // the offer. For separate microphone and talkback sections, the audio
     // section of esp_peer is written two times: one section on which the
@@ -296,7 +330,7 @@ char *sdp_answer_for_remote(const char *answer, const sdp_ctx_t *ctx)
         }
         copy_media(&out, m, ctx->media[i].mid,
                    type == SDP_MEDIA_AUDIO_MIC ? "sendonly" : type == SDP_MEDIA_AUDIO_TALK ? "recvonly" : NULL,
-                   type == SDP_MEDIA_AUDIO_TALK, true);
+                   type == SDP_MEDIA_AUDIO_TALK, ctx);
     }
     return out.buf;
 }

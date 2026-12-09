@@ -1,0 +1,11 @@
+--- a/eh_host_bus_sdio.c
++++ b/eh_host_bus_sdio.c
+@@ -725,7 +725,7 @@
+  * credit wait + wedge detection. Runtime-selected; the per-packet body of
+  * sdio_write_task below stays byte-identical when not negotiated. */
+ #define SDIO_AGGR_TX_LATENCY_BYPASS 256
+-#define SDIO_AGGR_CREDIT_WAIT_BULK_MS 12
++#define SDIO_AGGR_CREDIT_WAIT_BULK_MS 65
+ #define SDIO_AGGR_CREDIT_WAIT_CTRL_MS 200
+ #define SDIO_AGGR_NO_CREDIT_WEDGE     8
+ 

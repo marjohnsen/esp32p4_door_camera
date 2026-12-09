@@ -4,6 +4,7 @@
 // A-law audio. go2rtc always sends the offer, the camera answers.
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
@@ -20,5 +21,5 @@ esp_err_t webrtc_start(const webrtc_media_t *media);
 
 // Send one encoded frame to the peer. Safe to call from any task; the frame
 // is dropped if no peer is connected. `pts_ms` is the capture time.
-void webrtc_send_video(uint8_t *h264, size_t size, uint32_t pts_ms);
+bool webrtc_send_video(uint8_t *h264, size_t size, uint32_t pts_ms);
 void webrtc_send_audio(uint8_t *alaw, size_t size, uint32_t pts_ms);

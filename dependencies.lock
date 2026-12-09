@@ -66,7 +66,7 @@ dependencies:
       require: private
       version: '>=4.4'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32s3
@@ -295,10 +295,11 @@ dependencies:
     version: 5.5.6
 direct_dependencies:
 - espressif/esp_codec_dev
+- espressif/esp_h264
 - espressif/esp_peer
 - espressif/esp_video
 - espressif/esp_wifi_remote
 - idf
-manifest_hash: 0b47b7f0f53ef7f3ff1f127f799b9c7e0e5d5ef2d09e0394c1b31a668d639bbf
+manifest_hash: bf9d1de5d4c71665f7bee00123e212d53a1f4fa40129ae535371e541ae75167e
 target: esp32p4
 version: 2.0.0

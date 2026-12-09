@@ -11,3 +11,9 @@ void video_start(void);
 
 // Stop the capture. Returns when no more frames are sent.
 void video_stop(void);
+
+// Effective capture/encoder rate after selecting a sensor frame divisor.
+uint32_t video_frame_rate(void);
+
+// Request an IDR with in-band SPS/PPS on the capture task.
+void video_request_keyframe(void);

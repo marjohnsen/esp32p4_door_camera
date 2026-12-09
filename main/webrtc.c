@@ -1,6 +1,7 @@
 #include "webrtc.h"
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -9,10 +10,13 @@
 #include "freertos/task.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_peer.h"
 #include "esp_peer_default.h"
 #include "sdp.h"
 #include "settings.h"
+#include "video.h"
+#include "peer_transport.h"
 #include "signaling.h"
 
 #define STATS_PERIOD_S 10
@@ -29,14 +33,16 @@ static QueueHandle_t     s_queue;  // Signaling messages for signaling_task()
 static SemaphoreHandle_t s_lock;   // Guards the change of s_connected and the media start and stop
 static webrtc_media_t    s_media;
 static sdp_ctx_t         s_sdp;
-static volatile bool     s_connected;
+static atomic_bool       s_connected;
 
-// Counters for the statistics line in the log. They are only for diagnosis,
-// thus a lost count because of two tasks is acceptable.
-static struct {
-    uint32_t video_frames, video_bytes, video_max, video_errors;
+typedef struct {
+    uint32_t video_frames, video_bytes, video_max, video_errors, max_tx_age_ms;
     uint32_t audio_frames, audio_errors;
-} s_stats;
+} media_stats_t;
+
+static portMUX_TYPE s_stats_lock = portMUX_INITIALIZER_UNLOCKED;
+static media_stats_t s_stats;
+static int64_t s_stats_since_us;
 
 // Called from loop_task() (state of esp_peer) and from signaling_task() (new offer).
 static void set_connected(bool connected)
@@ -46,6 +52,10 @@ static void set_connected(bool connected)
         ESP_LOGI(TAG, "%s", connected ? "Connected" : "Disconnected");
         s_connected = connected;
         if (connected) {
+            portENTER_CRITICAL(&s_stats_lock);
+            s_stats_since_us = esp_timer_get_time();
+            s_stats = (media_stats_t){0};
+            portEXIT_CRITICAL(&s_stats_lock);
             s_media.start();
         } else {
             s_media.stop();
@@ -59,6 +69,8 @@ static int on_state(esp_peer_state_t state, void *ctx)
     ESP_LOGD(TAG, "esp_peer state %d", state);
     if (state == ESP_PEER_STATE_CONNECTED) {
         set_connected(true);
+    } else if (state == ESP_PEER_STATE_VIDEO_PLI_RECEIVED && s_connected) {
+        video_request_keyframe();
     } else if (state == ESP_PEER_STATE_DISCONNECTED || state == ESP_PEER_STATE_CONNECT_FAILED) {
         set_connected(false);
     }
@@ -112,7 +124,8 @@ static void send_to_peer(esp_peer_msg_type_t type, char *text)
 
 static void handle_offer(const char *offer)
 {
-    char *sdp = sdp_offer_for_peer(offer, &s_sdp);
+    sdp_ctx_t next_sdp;
+    char *sdp = sdp_offer_for_peer(offer, &next_sdp);
     if (sdp == NULL) {
         ESP_LOGE(TAG, "The SDP offer is not valid or not supported");
         return;
@@ -124,6 +137,7 @@ static void handle_offer(const char *offer)
     // complete, for example because go2rtc stopped during the handshake.
     set_connected(false);
     esp_peer_disconnect(s_peer);
+    s_sdp = next_sdp;
     esp_peer_new_connection(s_peer);
     send_to_peer(ESP_PEER_MSG_TYPE_SDP, sdp);
     free(sdp);
@@ -149,12 +163,22 @@ static void signaling_task(void *arg)
 
 static void log_stats(void)
 {
-    ESP_LOGI(TAG, "Sent in %d s: video %u frames, %u kbit/s, largest frame %u bytes, %u errors; "
-             "audio %u frames, %u errors", STATS_PERIOD_S,
-             (unsigned)s_stats.video_frames, (unsigned)(s_stats.video_bytes / (125 * STATS_PERIOD_S)),
-             (unsigned)s_stats.video_max, (unsigned)s_stats.video_errors,
-             (unsigned)s_stats.audio_frames, (unsigned)s_stats.audio_errors);
-    memset(&s_stats, 0, sizeof(s_stats));
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_stats_lock);
+    int64_t elapsed_us = now - s_stats_since_us;
+    media_stats_t stats = s_stats;
+    s_stats_since_us = now;
+    s_stats = (media_stats_t){0};
+    portEXIT_CRITICAL(&s_stats_lock);
+    if (elapsed_us <= 0) {
+        return;
+    }
+    ESP_LOGI(TAG, "Media in %u ms: video %u frames, %u kbit/s, largest %u bytes, %u failed, peak dequeue-to-UDP %u ms; "
+             "audio %u frames, %u failed", (unsigned)(elapsed_us / 1000),
+             (unsigned)stats.video_frames, (unsigned)(stats.video_bytes * 8000ULL / elapsed_us),
+             (unsigned)stats.video_max, (unsigned)stats.video_errors, (unsigned)stats.max_tx_age_ms,
+             (unsigned)stats.audio_frames, (unsigned)stats.audio_errors);
+    peer_transport_log_stats();
 }
 
 static void loop_task(void *arg)
@@ -183,28 +207,48 @@ static void on_signaling(const char *type, char *value)
     }
 }
 
-void webrtc_send_video(uint8_t *h264, size_t size, uint32_t pts_ms)
+bool webrtc_send_video(uint8_t *h264, size_t size, uint32_t pts_ms)
 {
     if (s_connected) {
         esp_peer_video_frame_t frame = { .pts = pts_ms, .data = h264, .size = size };
-        s_stats.video_errors += esp_peer_send_video(s_peer, &frame) != ESP_PEER_ERR_NONE;
-        s_stats.video_frames++;
-        s_stats.video_bytes += size;
-        s_stats.video_max = size > s_stats.video_max ? size : s_stats.video_max;
+        bool ok = peer_transport_send_video(s_peer, &frame);
+        uint32_t age_ms = (uint32_t)(esp_timer_get_time() / 1000) - pts_ms;
+        portENTER_CRITICAL(&s_stats_lock);
+        if (ok) {
+            s_stats.video_frames++;
+            s_stats.video_bytes += size;
+            if (age_ms > s_stats.max_tx_age_ms) {
+                s_stats.max_tx_age_ms = age_ms;
+            }
+        } else {
+            s_stats.video_errors++;
+        }
+        if (size > s_stats.video_max) {
+            s_stats.video_max = size;
+        }
+        portEXIT_CRITICAL(&s_stats_lock);
+        return ok;
     }
+    return false;
 }
 
 void webrtc_send_audio(uint8_t *alaw, size_t size, uint32_t pts_ms)
 {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_connected) {
         esp_peer_audio_frame_t frame = { .pts = pts_ms, .data = alaw, .size = size };
-        s_stats.audio_errors += esp_peer_send_audio(s_peer, &frame) != ESP_PEER_ERR_NONE;
-        s_stats.audio_frames++;
+        bool ok = esp_peer_send_audio(s_peer, &frame) == ESP_PEER_ERR_NONE;
+        portENTER_CRITICAL(&s_stats_lock);
+        s_stats.audio_errors += !ok;
+        s_stats.audio_frames += ok;
+        portEXIT_CRITICAL(&s_stats_lock);
     }
+    xSemaphoreGive(s_lock);
 }
 
 esp_err_t webrtc_start(const webrtc_media_t *media)
 {
+    ESP_RETURN_ON_ERROR(peer_transport_init(), TAG, "Cannot initialize media transport");
     s_media = *media;
     s_queue = xQueueCreate(16, sizeof(signaling_msg_t));
     s_lock = xSemaphoreCreateMutex();
@@ -216,6 +260,7 @@ esp_err_t webrtc_start(const webrtc_media_t *media)
     // offer, but makes an offer of its own.
     esp_peer_default_cfg_t default_cfg = {
         .keep_role = true,
+        .rtp_cfg.max_resend_count = 2,
     };
     // go2rtc is in the local network, thus no STUN or TURN server is used.
     esp_peer_cfg_t cfg = {
@@ -229,7 +274,7 @@ esp_err_t webrtc_start(const webrtc_media_t *media)
             .codec = ESP_PEER_VIDEO_CODEC_H264,
             .width = VIDEO_WIDTH,
             .height = VIDEO_HEIGHT,
-            .fps = VIDEO_FPS,
+            .fps = video_frame_rate(),
         },
         .audio_dir = ESP_PEER_MEDIA_DIR_SEND_RECV,
         .video_dir = ESP_PEER_MEDIA_DIR_SEND_ONLY,

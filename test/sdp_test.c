@@ -86,8 +86,10 @@ static void test_go2rtc(void)
     expect(section(answer, 0), "a=mid:0", 1);
     expect(section(answer, 0), "a=sendonly", 1);
     expect(section(answer, 0), "a=ssrc:1 cname:webrtc-h264", 1);
-    expect(section(answer, 0), "a=rtcp-fb:96 nack", 0);
+    expect(section(answer, 0), "a=rtcp-fb:96 nack", 1);
     expect(section(answer, 0), "a=rtcp-fb:96 nack pli", 1);
+    expect(section(answer, 0), "a=rtcp-fb:96 ccm fir", 0);
+    expect(section(answer, 0), "a=rtcp-fb:96 transport-cc", 0);
     expect(section(answer, 1), "m=audio 9 UDP/TLS/RTP/SAVPF 8", 1);
     expect(section(answer, 1), "a=mid:1", 1);
     expect(section(answer, 1), "a=sendonly", 1);
@@ -131,6 +133,20 @@ static void test_single_audio(void)
     assert(section(answer, 2) == NULL);
 }
 
+static void test_feedback(void)
+{
+    sdp_ctx_t ctx;
+    char *offer = sdp_offer_for_peer("m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=mid:v\r\n"
+                                     "a=rtcp-fb:97 nack\r\na=rtcp-fb:* nack pli\r\n", &ctx);
+    assert(offer);
+    free(offer);
+    char *answer = sdp_answer_for_remote(read_file("test/esp_peer_answer.sdp"), &ctx);
+    assert(answer);
+    expect(answer, "a=rtcp-fb:96 nack", 0);
+    expect(answer, "a=rtcp-fb:96 nack pli", 1);
+    free(answer);
+}
+
 static void test_not_supported(void)
 {
     sdp_ctx_t ctx;
@@ -168,6 +184,7 @@ int main(void)
 {
     test_go2rtc();
     test_single_audio();
+    test_feedback();
     test_not_supported();
     test_g711();
     printf("OK\n");
